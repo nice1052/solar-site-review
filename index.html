@@ -2307,12 +2307,96 @@ a{color:var(--accent);}
   }
 
   // ---- 위성사진: 브이월드 위성 타일을 이어 붙여 PNG로 (도면 그리는 칸 크기 그대로) ----
-  // 타일 서버가 다른 사이트에서 그림 읽기를 막으면(CORS) null을 돌려주고, 도면은 위성사진 없이 만든다.
+  // 돌려주는 값: 성공·일부 성공이면 { png, w, h, ppm, total, missing }, 한 장도 못 받으면 { error: 원인 } → 도면은 위성사진 없이 만든다.
+  var SAT_TILE = { tries:3, timeoutMs:12000, totalMs:60000, parallel:8, waitMs:600, maxTiles:400 };
+  // 원인별 안내 문구 (사용자에게 그대로 보임)
+  var SAT_FAIL_TEXT = {
+    offline: '인터넷 연결이 끊겨 있습니다. 연결을 확인하고 다시 눌러주세요.',
+    network: '브이월드 서버에 연결하지 못했습니다. 인터넷 연결이나 회사 보안프로그램(방화벽)을 확인하고 다시 눌러주세요.',
+    timeout: '브이월드 서버의 응답이 너무 늦습니다. 잠시 뒤 다시 눌러주세요.',
+    cors: '브이월드가 이 사이트에서 사진을 저장하는 것을 막고 있습니다(CORS). 다시 눌러도 같으면 개발 담당(Claude)에게 이 문구를 알려주세요.',
+    auth: '브이월드 인증키가 거절되었습니다. 인증키 사용기간과 등록된 사이트 주소를 확인해야 합니다.',
+    limit: '브이월드에 요청이 너무 많이 몰렸습니다. 몇 분 뒤 다시 눌러주세요.',
+    server: '브이월드 서버가 사진 대신 오류를 보냈습니다. 잠시 뒤 다시 누르고, 계속되면 인증키를 확인해야 합니다.',
+    missing: '이 위치의 위성사진이 브이월드에 없습니다.',
+    notimage: '브이월드가 사진 대신 다른 내용(오류 안내 등)을 보냈습니다. 인증키나 서비스 점검 여부를 확인해야 합니다.',
+    canvas: '브라우저가 사진을 만들지 못했습니다. 다른 창을 닫거나 크롬·엣지에서 다시 눌러주세요.'
+  };
+  function satFailByStatus(st){
+    if(st === 401 || st === 403) return 'auth';
+    if(st === 404 || st === 204) return 'missing';
+    if(st === 429) return 'limit';
+    return 'server';
+  }
+  // 타일 한 장을 한 번 받아 본다 → 그림(img) 또는 실패 원인({ satFail })
+  function fetchTileOnce(url, fresh, ms){
+    var ctl = new AbortController(), timedOut = false;
+    var timer = setTimeout(function(){ timedOut = true; ctl.abort(); }, ms);
+    // fresh: 브라우저에 저장된 응답을 쓰지 않고 새로 받음. 지도가 먼저 받아 둔 잘못된 응답(CORS 표시 없음 등)을 다시 쓰지 않으려는 예방 조치
+    return fetch(url, { mode:'cors', credentials:'omit', cache: fresh ? 'reload' : 'default', signal: ctl.signal }).then(function(r){
+      if(!r.ok || r.status === 204) throw { satFail: satFailByStatus(r.status) };
+      return r.blob();
+    }).then(function(blob){
+      return new Promise(function(res, rej){
+        var img = new Image(), u = URL.createObjectURL(blob);
+        img.onload = function(){ URL.revokeObjectURL(u); res(img); };
+        img.onerror = function(){ URL.revokeObjectURL(u); rej({ satFail:'notimage' }); };
+        img.src = u;
+      });
+    }).catch(function(e){
+      throw { satFail: timedOut ? 'timeout' : (e && e.satFail) || 'blocked' };   // blocked: 연결 실패인지 CORS인지 아직 모름
+    }).then(function(img){ clearTimeout(timer); return img; }, function(e){ clearTimeout(timer); throw e; });
+  }
+  // 브라우저는 "연결 실패"와 "CORS로 막힘"을 구분해 주지 않아서, 읽기 권한 없이 한 번 더 불러 보고 가른다.
+  function diagnoseBlocked(url){
+    if(navigator.onLine === false) return Promise.resolve('offline');
+    var ctl = new AbortController(), timer = setTimeout(function(){ ctl.abort(); }, 8000);
+    return fetch(url, { mode:'no-cors', credentials:'omit', cache:'reload', signal: ctl.signal }).then(function(){
+      return new Promise(function(res){
+        var img = new Image();                        // 화면에 보이기만 되면(저장은 안 됨) CORS 문제
+        img.onload = function(){ res('cors'); };
+        img.onerror = function(){ res('server'); };   // 서버에 닿기는 하지만 사진이 아님
+        setTimeout(function(){ res('server'); }, 8000);
+        img.src = url;
+      });
+    }, function(){ return 'network'; }).then(function(v){ clearTimeout(timer); return v; });
+  }
+  // 타일 여러 장을 몇 장씩 나눠 받는다. 일시적 실패는 다시 시도. jobs: [{ url, draw(img) }]
+  function loadTiles(jobs, onProgress){
+    var end = Date.now() + SAT_TILE.totalMs, next = 0, done = 0, ok = 0, givenUp = 0, fails = {}, blockedUrl = null;
+    function wait(ms){ return new Promise(function(res){ setTimeout(res, ms); }); }
+    function one(job, n){
+      var left = end - Date.now();
+      if(left <= 0) return Promise.reject({ satFail:'timeout' });
+      return fetchTileOnce(job.url, n > 0, Math.min(SAT_TILE.timeoutMs, left)).catch(function(e){
+        // 인증 거절·사진 없음은 다시 해도 같음. 한 장도 못 받은 채 여러 장이 끝내 실패했으면 나머지는 한 번씩만 시도(오래 기다리지 않게)
+        var again = e.satFail !== 'auth' && e.satFail !== 'missing' && !(ok === 0 && givenUp >= SAT_TILE.parallel);
+        var pause = SAT_TILE.waitMs * Math.pow(2, n);
+        if(!again || n + 1 >= SAT_TILE.tries || Date.now() + pause >= end) throw e;
+        return wait(pause).then(function(){ return one(job, n + 1); });
+      });
+    }
+    function worker(){
+      if(next >= jobs.length) return Promise.resolve();
+      var job = jobs[next++];
+      return one(job, 0).then(function(img){ job.draw(img); ok++; }, function(e){
+        givenUp++; fails[e.satFail] = (fails[e.satFail] || 0) + 1;
+        if(e.satFail === 'blocked') blockedUrl = job.url;
+      }).then(function(){ done++; if(onProgress) onProgress(done, jobs.length); return worker(); });
+    }
+    var ws = [];
+    for(var i = 0; i < Math.min(SAT_TILE.parallel, jobs.length); i++) ws.push(worker());
+    return Promise.all(ws).then(function(){
+      var why = Object.keys(fails).sort(function(x, y){ return fails[y] - fails[x]; })[0] || null;   // 가장 많은 원인
+      if(ok || why !== 'blocked') return { ok: ok, why: why };
+      return diagnoseBlocked(blockedUrl).then(function(v){ return { ok: 0, why: v }; });
+    });
+  }
   function lonLatToWorldPx(lon, lat, z){
     var n = 256 * Math.pow(2, z), r = lat * Math.PI/180;
     return [ (lon + 180) / 360 * n, (1 - Math.log(Math.tan(r) + 1/Math.cos(r)) / Math.PI) / 2 * n ];
   }
-  function captureSatellite(minXm, minYm, maxXm, maxYm, outW){
+  function captureSatellite(minXm, minYm, maxXm, maxYm, outW, onProgress){
     // 1m당 픽셀 수를 정수로 맞춤 → PNG에 해상도(pHYs, 픽셀/m)를 정확히 적을 수 있음
     var ppm = Math.max(1, Math.round(outW / (maxXm - minXm)));
     outW = Math.round(ppm * (maxXm - minXm));
@@ -2325,35 +2409,36 @@ a{color:var(--accent);}
       var res = 156543.034 * Math.cos(o.lat0 * Math.PI/180) / Math.pow(2, zz);
       if(res <= mPerPx){ z = zz; break; }
     }
-    var a = lonLatToWorldPx(sw[0], ne[1], z), b = lonLatToWorldPx(ne[0], sw[1], z);
-    var tx0 = Math.floor(a[0]/256), ty0 = Math.floor(a[1]/256), tx1 = Math.floor(b[0]/256), ty1 = Math.floor(b[1]/256);
-    if((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 400) return Promise.resolve(null);
+    var a, b, tx0, ty0, tx1, ty1;
+    for(;; z--){   // 부지가 아주 넓어 타일이 너무 많으면 한 단계 덜 자세한 사진으로
+      a = lonLatToWorldPx(sw[0], ne[1], z); b = lonLatToWorldPx(ne[0], sw[1], z);
+      tx0 = Math.floor(a[0]/256); ty0 = Math.floor(a[1]/256); tx1 = Math.floor(b[0]/256); ty1 = Math.floor(b[1]/256);
+      if((tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= SAT_TILE.maxTiles || z <= 6) break;
+    }
     var mos = document.createElement('canvas');
     mos.width = (tx1 - tx0 + 1) * 256; mos.height = (ty1 - ty0 + 1) * 256;
     var mctx = mos.getContext('2d'), jobs = [];
-    for(var ty = ty0; ty <= ty1; ty++) for(var tx = tx0; tx <= tx1; tx++){
-      jobs.push(new Promise(function(res){
-        var img = new Image(), px = (tx - tx0) * 256, py = (ty - ty0) * 256;
-        img.crossOrigin = 'anonymous';
-        img.onload = function(){ mctx.drawImage(img, px, py); res(true); };
-        img.onerror = function(){ res(false); };
-        img.src = 'https://api.vworld.kr/req/wmts/1.0.0/' + VWORLD_KEY + '/Satellite/' + z + '/' + ty + '/' + tx + '.jpeg';
-      }));
+    if(!mctx) return Promise.resolve({ error:'canvas' });
+    mctx.fillStyle = '#d9d9d9'; mctx.fillRect(0, 0, mos.width, mos.height);   // 못 받은 칸은 회색으로 남음
+    function addJob(tx, ty){
+      jobs.push({
+        url: 'https://api.vworld.kr/req/wmts/1.0.0/' + VWORLD_KEY + '/Satellite/' + z + '/' + ty + '/' + tx + '.jpeg',
+        draw: function(img){ mctx.drawImage(img, (tx - tx0) * 256, (ty - ty0) * 256); }
+      });
     }
-    return Promise.all(jobs).then(function(ok){
-      if(!ok.some(Boolean)) return null;
+    for(var ty = ty0; ty <= ty1; ty++) for(var tx = tx0; tx <= tx1; tx++) addJob(tx, ty);
+    return loadTiles(jobs, onProgress).then(function(t){
+      if(!t.ok) return { error: t.why || 'network' };
       var outH = Math.round(outW * (maxYm - minYm) / (maxXm - minXm));
       var cv = document.createElement('canvas'); cv.width = outW; cv.height = outH;
       cv.getContext('2d').drawImage(mos, a[0] - tx0*256, a[1] - ty0*256, b[0] - a[0], b[1] - a[1], 0, 0, outW, outH);
-      return new Promise(function(res){
-        try{
-          cv.toBlob(function(blob){
-            if(!blob){ res(null); return; }
-            blob.arrayBuffer().then(function(buf){ res({ png:pngWithResolution(new Uint8Array(buf), ppm), w:outW, h:outH, ppm:ppm }); }, function(){ res(null); });
-          }, 'image/png');
-        }catch(e){ res(null); }   // 다른 사이트 그림이라 읽기 막힘(CORS)
+      return new Promise(function(res){ cv.toBlob(res, 'image/png'); }).then(function(blob){
+        if(!blob) return { error:'canvas' };
+        return blob.arrayBuffer().then(function(buf){
+          return { png:pngWithResolution(new Uint8Array(buf), ppm), w:outW, h:outH, ppm:ppm, total:jobs.length, missing:jobs.length - t.ok, why:t.why };
+        });
       });
-    }).catch(function(){ return null; });
+    }).catch(function(){ return { error:'canvas' }; });
   }
 
   // PNG에 해상도(pHYs: 1m당 픽셀 수) 넣기 — CAD에서 이미지를 붙일 때 실제 크기(m)로 인식하게
@@ -2572,7 +2657,11 @@ a{color:var(--accent);}
     var A = FRAME_DRAW_AREA, S = plan.scale;
     var m0x = rect.minX + (plan.fx + A.x0*S) / 1000, m0y = rect.minY + (plan.fy + A.y0*S) / 1000;
     var m1x = rect.minX + (plan.fx + A.x1*S) / 1000, m1y = rect.minY + (plan.fy + A.y1*S) / 1000;
-    Promise.all([loadDxfLib(), captureSatellite(m0x, m0y, m1x, m1y, 3000)]).then(function(r){
+    var satFail = null, working = true;
+    var satJob = captureSatellite(m0x, m0y, m1x, m1y, 3000, function(done, total){
+      if(working) exportStatus('배치도를 만드는 중… 위성사진 ' + done + '/' + total + '장');
+    }).then(function(c){ if(c.error){ satFail = c.error; return null; } return c; });
+    Promise.all([loadDxfLib(), satJob]).then(function(r){
       // 사진 파일 이름은 영문·숫자만 (한글 경로를 못 찾는 CAD가 있어서)
       var pnu = state.parcels.length ? String(state.parcels[0].pnu || '').replace(/\D/g, '') : '';
       // 받을 때마다 다른 이름(시각 포함) — 같은 폴더에 예전 사진이 남아 있으면 CAD가 그 사진을 잘못 붙이는 일을 막음
@@ -2611,17 +2700,17 @@ a{color:var(--accent);}
           '',
           '도면 기준: 단위 mm, 정북이 위쪽, 축척 1:' + S + ' (A3). 도면 원점(0,0)은 필지들을 감싸는 사각형의 왼쪽 아래 모서리입니다.',
           '노란 표시는 인쇄 전에 PV_SAT_REF 레이어를 끄면 됩니다.'
-        ].join('\r\n');
+        ].concat(sat.missing ? ['', '[사진의 회색 칸]', '위성사진 ' + sat.total + '장 중 ' + sat.missing + '장을 브이월드에서 받지 못해 그 자리가 회색입니다. 위치·축척은 맞습니다. 사이트에서 배치도를 다시 받으면 채워질 수 있습니다.'] : []).join('\r\n');
         var guideBytes = new TextEncoder().encode('\ufeff' + guide);
         downloadBlob(makeZip([{ name: base + '.dxf', data: dxfBytes }, { name: imgName, data: sat.png }, { name: '읽어주세요_위성사진_맞추기.txt', data: guideBytes }]), base + '.zip');
-        exportStatus('배치도(.zip)를 내려받았습니다 — 꼭 압축을 먼저 풀고, 풀린 폴더에서 .dxf를 여세요(위성사진이 자동으로 깔림). 사진이 안 보이면 zip 안 "읽어주세요" 파일대로 노란 기준점에 붙이면 됩니다. 축척 1:' + S + ' (A3)');
+        exportStatus((sat.missing ? '⚠️ 위성사진 ' + sat.total + '장 중 ' + sat.missing + '장을 받지 못해 그 자리는 회색입니다(위치·축척은 맞음). 원인: ' + (SAT_FAIL_TEXT[sat.why] || SAT_FAIL_TEXT.network) + ' ' : '') + '배치도(.zip)를 내려받았습니다 — 꼭 압축을 먼저 풀고, 풀린 폴더에서 .dxf를 여세요(위성사진이 자동으로 깔림). 사진이 안 보이면 zip 안 "읽어주세요" 파일대로 노란 기준점에 붙이면 됩니다. 축척 1:' + S + ' (A3)');
       } else {
         downloadBlob(new Blob([dxfBytes], { type:'application/dxf' }), base + '.dxf');
-        exportStatus('배치도(.dxf)를 내려받았습니다. 축척 1:' + S + ' (A3). 위성사진은 브이월드에서 받지 못해 넣지 못했습니다.');
+        exportStatus('배치도(.dxf)를 내려받았습니다. 축척 1:' + S + ' (A3). ⚠️ 위성사진은 넣지 못했습니다. 원인: ' + (SAT_FAIL_TEXT[satFail] || SAT_FAIL_TEXT.network));
       }
     }).catch(function(e){
       exportStatus('배치도를 만드는 중 문제가 생겼습니다: ' + (e && e.message ? e.message : e), true);
-    }).then(function(){ btn.disabled = false; });
+    }).then(function(){ working = false; btn.disabled = false; });
   });
 
   // ---- 상세견적 엑셀 (ExcelJS — 버튼을 누를 때만 불러옴) ----
