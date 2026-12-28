@@ -512,7 +512,7 @@ a{color:var(--accent);}
               <label for="estAdmin">견적 요율 — 일반관리비</label>
               <select id="estAdmin">
                 <option value="company" selected>회사 양식 값 (3%)</option>
-                <option value="pps">조달청 건축공사 (50억 미만 8%, 커질수록 낮아짐)</option>
+                <option value="six">6%</option>
               </select>
             </div>
             <div class="field">
@@ -2705,9 +2705,11 @@ a{color:var(--accent);}
     special:  { text:'특수건설공사', rate:[2.07, 1.59, 1.64], base:2450000 },
     building: { text:'건축공사',     rate:[3.11, 2.28, 2.37], base:4325000 }
   };
-  // 일반관리비·이윤(조달청 건축공사): 추정가격 50억·300억·1000억 미만, 그 이상
+  // 일반관리비: 회사 양식 값(3%) 대신 고를 수 있는 요율(사용자 지정, 모든 공사 규모에 같은 값)
+  var EST_ADMIN_ALT = 6;
+  // 이윤(조달청 건축공사): 추정가격 50억·300억·1000억 미만, 그 이상
   var EST_PRICE_LIMITS = [5000000000, 30000000000, 100000000000];
-  var EST_PPS_ADMIN = [8, 6.5, 5, 4.5], EST_PPS_PROFIT = [15, 12, 10, 9];
+  var EST_PPS_PROFIT = [15, 12, 10, 9];
 
   // 구간별 요율을 고르는 엑셀 수식: IF(기준<한도1,요율1,IF(기준<한도2,요율2,…))
   function bracketFormula(base, limits, rates){
@@ -2719,7 +2721,7 @@ a{color:var(--accent);}
   function applyEstimateRates(q){
     var v = function(id){ return document.getElementById(id).value; };
     var period = EST_PERIODS[v('estPeriod')], safety = EST_SAFETY[v('estSafety')];
-    var ppsAdmin = v('estAdmin') === 'pps', ppsProfit = v('estProfit') === 'pps';
+    var altAdmin = v('estAdmin') === 'six', ppsProfit = v('estProfit') === 'pps';
     var direct = '(K14+K17)';   // 직접공사비 = 재료비 + 직접노무비
     function setf(addr, f){ q.getCell(addr).value = { formula: f }; }
 
@@ -2731,26 +2733,23 @@ a{color:var(--accent);}
     setf('K23', 'TRUNC(' + direct + '*P23/100+IF(' + inBase + ',' + safety.base + ',0))');
     setf('D23', '"재료비,직접노무비의 "&TEXT(P23,"0.00")&" %"&IF(' + inBase + '," + ' + (safety.base / 10000) + '만원","")');
 
-    // 조달청 값은 추정가격(관급자재 제외) 구간으로 정한다. 일반관리비·이윤이 정해져야 추정가격이 나오므로
-    // 가장 작은 구간 요율(8%·15%)로 어림한 값을 P29에 두고 구간을 고른다.
-    if(ppsAdmin || ppsProfit){
-      var cost = '(K13+K16+K20)', a0 = EST_PPS_ADMIN[0] + '/100', p0 = EST_PPS_PROFIT[0] + '/100';
-      setf('P29', cost + '*(1+' + a0 + ')+(K16+K20+' + cost + '*' + a0 + ')*' + p0 + '+K34+K35');
-    }
-    if(ppsAdmin){
-      setf('P28', bracketFormula('P29', EST_PRICE_LIMITS, EST_PPS_ADMIN));
+    if(altAdmin){
+      q.getCell('P28').value = EST_ADMIN_ALT;
       setf('K28', '(K13+K16+K20)*P28/100');
-      setf('D28', '"재료비,노무비,경비의 "&TEXT(P28,"0.0")&"%"');
+      q.getCell('D28').value = '재료비,노무비,경비의 ' + EST_ADMIN_ALT + '%';
     }
+    // 조달청 이윤은 추정가격(관급자재 제외) 구간으로 정한다. 이윤이 정해져야 추정가격이 나오므로
+    // 가장 작은 구간 요율(15%)로 어림한 값을 P29에 두고 구간을 고른다.
     if(ppsProfit){
+      setf('P29', '(K13+K16+K20+K28)+(K16+K20+K28)*' + EST_PPS_PROFIT[0] + '/100+K34+K35');
       setf('P30', bracketFormula('P29', EST_PRICE_LIMITS, EST_PPS_PROFIT));
       setf('K30', 'TRUNC((K16+K20+K28)*P30/100)');
       setf('D30', '"노무비,경비,일반관리비의 "&TEXT(P30,"0")&"%"');
     }
     // 기본값에서 바꾼 경우에만 비고에 어떤 기준인지 남긴다
-    if(period !== EST_PERIODS.m6 || safety !== EST_SAFETY.special || ppsAdmin || ppsProfit){
+    if(period !== EST_PERIODS.m6 || safety !== EST_SAFETY.special || altAdmin || ppsProfit){
       q.getCell('D39').value = q.getCell('D39').value + ' / 선택한 요율: 공사기간 ' + period.text +
-        ', 산업안전보건관리비 ' + safety.text + ', 일반관리비 ' + (ppsAdmin ? '조달청(건축)' : '회사 값') +
+        ', 산업안전보건관리비 ' + safety.text + ', 일반관리비 ' + (altAdmin ? EST_ADMIN_ALT + '%' : '회사 값') +
         ', 이윤 ' + (ppsProfit ? '조달청(건축)' : '회사 값');
     }
   }
